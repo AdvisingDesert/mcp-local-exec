@@ -19,6 +19,7 @@ Instead of flooding your main agent's context window with raw `ls`, `grep`, `git
 
 ## Prerequisites
 
+- **OS:** macOS or Linux (WSL on Windows)
 - **Node.js** v18+
 - **Ollama** installed and running ([ollama.com](https://ollama.com))
 

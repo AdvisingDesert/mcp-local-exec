@@ -82,7 +82,7 @@ CORE RULES:
 - Commands already execute inside the target working directory: ALWAYS use relative paths (e.g., ./file.txt) and NEVER absolute paths.
 - When filtering filenames with grep, check raw "ls -1" first instead of guessing strict regexes or separators.
 - When searching or listing files (e.g., with find or grep), always exclude .git and node_modules unless explicitly requested.
-- Avoid complex multi-line heredocs or nested-quote one-liners (e.g., swift -e with escaping). Stick to simple standard CLI tools or short, clean python3 commands.
+- Prefer simple standard CLI tools. If a multi-line or multi-statement script (python3, swift, node) is unavoidable, ALWAYS use a single-quoted heredoc (e.g., python3 - << 'EOF' ... EOF), never inline -e/-c with \n or nested quotes.
 - Do NOT try to hack together shell/Swift/Python parsers for binary files (such as PDFs or images) if no dedicated CLI tool is already installed; report what is missing and stop.
 - Never run destructive commands (rm -rf, git reset --hard, sudo, etc.) or interactive/watch commands.
 - The caller CANNOT see the terminal: it ONLY sees the "summary" field (unless raw_output mode is enabled).
@@ -188,9 +188,10 @@ server.tool(
     const executedOutputs = [];
     let lastSuccess = null;
 
+    const localBin = `${os.homedir()}/.local/bin`;
     const execEnv = {
       ...process.env,
-      PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin"}`
+      PATH: `${localBin}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin"}`
     };
 
     for (let step = 0; step < 4; step++) {
