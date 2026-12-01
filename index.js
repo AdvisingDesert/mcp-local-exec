@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { exec } from "node:child_process";
+import os from "node:os";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { pathToFileURL } from "node:url";
@@ -8,6 +9,14 @@ import { pathToFileURL } from "node:url";
 const execAsync = promisify(exec);
 const OLLAMA_URL = process.env.OLLAMA_URL || "http://localhost:11434/api/chat";
 const MODEL = process.env.OLLAMA_MODEL || "qwen3.5:4b";
+
+const PLATFORM = os.platform();
+const OS_NAME =
+  PLATFORM === "darwin" ? "macOS" :
+  PLATFORM === "linux" ? "Linux" :
+  PLATFORM === "win32" ? "Windows" :
+  PLATFORM;
+const SHELL_NAME = PLATFORM === "win32" ? "cmd.exe" : "/bin/sh";
 
 // Hard guardrail against destructive or privileged commands
 const BLOCKED_PATTERNS = [
@@ -19,8 +28,33 @@ const BLOCKED_PATTERNS = [
   /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;/
 ];
 
+// Prevent wasting steps on Linux package managers when running on macOS
+const WRONG_OS_PATTERNS = PLATFORM === "darwin"
+  ? [/\b(apt-get|apt|yum|dnf|pacman)\b/i]
+  : [];
+
 export function isCommandBlocked(cmd) {
   return BLOCKED_PATTERNS.some((pattern) => pattern.test(cmd));
+}
+
+export function isWrongOsCommand(cmd, platform = PLATFORM) {
+  if (platform !== "darwin") return false;
+  return /\b(apt-get|apt|yum|dnf|pacman)\b/i.test(cmd);
+}
+
+// Detect simple listing commands whose verbatim output should not be rewritten by a small LLM
+export function isPureListingCommand(cmd) {
+  const trimmed = cmd.trim();
+  const isListingStart = /^(ls|find|pwd|git\s+status)\b/.test(trimmed);
+  const hasAggregationOrScript = /\|\s*(wc|awk|sed|python3?|node|jq|xargs)\b|[;&]{1,2}/.test(trimmed);
+  return isListingStart && !hasAggregationOrScript;
+}
+
+// grep/rg return exit code 1 when there are zero matches (not a fatal execution error)
+export function isNoMatchExit(cmd, err) {
+  const hasSearchCmd = /\b(grep|egrep|fgrep|rg)\b/.test(cmd);
+  const hasStderr = Boolean((err.stderr || "").trim());
+  return hasSearchCmd && err.code === 1 && !hasStderr;
 }
 
 const DECISION_SCHEMA = {
@@ -35,19 +69,26 @@ const DECISION_SCHEMA = {
 };
 
 const SYSTEM_PROMPT = `You are a local shell executor. You receive a goal and solve it by running terminal commands.
+ENVIRONMENT: OS=${OS_NAME} (${os.arch()}), Shell=${SHELL_NAME}.
+
 Respond ALWAYS and ONLY with valid JSON choosing one of these two actions:
 1) To run one or more commands: {"action": "run", "command": "shell command"}
 2) When you have gathered the requested data: {"action": "done", "summary": "concrete extracted data"}
 
 CORE RULES:
+- Use ONLY commands and flags valid for ${OS_NAME} and ${SHELL_NAME}.${PLATFORM === "darwin" ? " NEVER use Linux-only tools like apt-get or apt." : ""}
+- NEVER install packages or system tools (pip install, brew install, apt-get, npm install -g, etc.) unless the objective explicitly asks to install them.
 - Combine multiple read commands into a single step using && or ; (e.g., "ls -la && git status -sb") to finish in as few steps as possible.
 - Commands already execute inside the target working directory: ALWAYS use relative paths (e.g., ./file.txt) and NEVER absolute paths.
+- When filtering filenames with grep, check raw "ls -1" first instead of guessing strict regexes or separators.
 - When searching or listing files (e.g., with find or grep), always exclude .git and node_modules unless explicitly requested.
+- Avoid complex multi-line heredocs or nested-quote one-liners (e.g., swift -e with escaping). Stick to simple standard CLI tools or short, clean python3 commands.
+- Do NOT try to hack together shell/Swift/Python parsers for binary files (such as PDFs or images) if no dedicated CLI tool is already installed; report what is missing and stop.
 - Never run destructive commands (rm -rf, git reset --hard, sudo, etc.) or interactive/watch commands.
-- The caller CANNOT see the terminal: it ONLY sees the "summary" field.
-- In "summary", NEVER describe what you did (do NOT write "I ran ls" or "Checked git status"). ALWAYS report the actual extracted data directly: exact file names, sizes, values, dates, git status, relevant lines, or requested output.`;
+- The caller CANNOT see the terminal: it ONLY sees the "summary" field (unless raw_output mode is enabled).
+- In "summary", NEVER describe what you did (do NOT write "I ran ls" or "Checked git status"). ALWAYS report the actual extracted data directly and verbatim (exact file names, hashes, values, dates, git status, relevant lines).`;
 
-async function askOllama(messages, externalSignal) {
+async function callOllamaOnce(messages, externalSignal) {
   const timeoutSignal = AbortSignal.timeout(45000);
   const signal = externalSignal
     ? AbortSignal.any([externalSignal, timeoutSignal])
@@ -66,8 +107,8 @@ async function askOllama(messages, externalSignal) {
       keep_alive: "30m",
       options: {
         temperature: 0,
-        num_ctx: 4096,
-        num_predict: 600
+        num_ctx: 8192,
+        num_predict: 1200
       }
     })
   });
@@ -79,17 +120,48 @@ async function askOllama(messages, externalSignal) {
   if (!data?.message?.content) {
     throw new Error("Empty response from Ollama");
   }
-  return JSON.parse(data.message.content);
+  return data;
 }
 
-const server = new McpServer({ name: "local-exec", version: "1.0.0" });
+async function askOllama(messages, externalSignal) {
+  let lastError;
+  const workingMessages = [...messages];
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const data = await callOllamaOnce(workingMessages, externalSignal);
+    const rawContent = data.message.content;
+
+    try {
+      return JSON.parse(rawContent);
+    } catch (err) {
+      lastError = err;
+      if (attempt === 0) {
+        const reason = data.done_reason === "length"
+          ? "truncated due to length limit"
+          : `invalid JSON (${err.message})`;
+        workingMessages.push({
+          role: "user",
+          content: `Your previous response was ${reason}. Respond again with a shorter, strictly valid JSON object matching the schema. Avoid long inline scripts or multiline heredocs.`
+        });
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+const server = new McpServer({ name: "local-exec", version: "1.1.0" });
 
 server.tool(
   "local_exec",
-  `Delegates a terminal task to a local Ollama model (${MODEL}) and returns the extracted result to save context tokens.`,
+  `Delegates a terminal task to a local Ollama model (${MODEL}) and returns the extracted result to save context tokens. Set raw_output=true to return verbatim terminal stdout without LLM rewriting (recommended for file listings, paths, hashes, or exact snippets).`,
   {
     task: z.string().describe("Clear, self-contained objective to complete in the terminal"),
-    cwd: z.string().describe("Absolute path of the working directory")
+    cwd: z.string().describe("Absolute path of the working directory"),
+    raw_output: z
+      .boolean()
+      .optional()
+      .describe("If true, returns the verbatim stdout/stderr of the executed command without LLM summarization (prevents alteration of filenames/hashes)")
   },
   {
     title: "Local Terminal Executor",
@@ -98,18 +170,24 @@ server.tool(
     idempotentHint: false,
     openWorldHint: true
   },
-  async ({ task, cwd }, extra) => {
+  async ({ task, cwd, raw_output }, extra) => {
     const signal = extra?.signal;
+    const rawModeNote = raw_output === true
+      ? "\nraw_output mode is ENABLED: once you get the exact output needed, immediately reply with {\"action\": \"done\", \"summary\": \"\"} without rewriting the output."
+      : "";
+
     const messages = [
       { role: "system", content: SYSTEM_PROMPT },
       {
         role: "user",
-        content: `You are already in the target working directory. Use relative paths only.\nObjective: ${task}\nRemember: in the final summary, report all concrete data obtained from the output, not a narration of what you ran.`
+        content: `You are already in the target working directory. Use relative paths only.\nObjective: ${task}\nRemember: in the final summary, report all concrete data obtained from the output, not a narration of what you ran.${rawModeNote}`
       }
     ];
 
     let consecutiveErrors = 0;
     const executedOutputs = [];
+    let lastSuccess = null;
+
     const execEnv = {
       ...process.env,
       PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin"}`
@@ -128,6 +206,21 @@ server.tool(
       }
 
       if (decision.action === "done") {
+        // Explicit raw_output=true -> return verbatim stdout without LLM rewriting
+        if (raw_output === true && lastSuccess) {
+          return { content: [{ type: "text", text: lastSuccess.raw }] };
+        }
+
+        // Auto pass-through for simple listing commands when raw_output is not explicitly false
+        if (
+          raw_output === undefined &&
+          lastSuccess &&
+          isPureListingCommand(lastSuccess.command) &&
+          lastSuccess.raw.length <= 2500
+        ) {
+          return { content: [{ type: "text", text: lastSuccess.raw }] };
+        }
+
         const text = (decision.summary || "").trim();
         if (text) {
           return { content: [{ type: "text", text }] };
@@ -148,6 +241,15 @@ server.tool(
           };
         }
 
+        if (isWrongOsCommand(decision.command)) {
+          messages.push({ role: "assistant", content: JSON.stringify(decision) });
+          messages.push({
+            role: "user",
+            content: `Command rejected: this machine runs ${OS_NAME}, not Linux. Do NOT use Linux package managers (apt-get/apt/yum/dnf) and do NOT install packages. Use native ${OS_NAME} tools or finish with action "done" explaining what is missing.`
+          });
+          continue;
+        }
+
         try {
           const { stdout, stderr } = await execAsync(decision.command, {
             cwd,
@@ -157,14 +259,31 @@ server.tool(
             signal
           });
           consecutiveErrors = 0;
-          const output = (stdout || stderr || "OK (no output)").trim().slice(0, 2500);
-          executedOutputs.push(`$ ${decision.command}\n${output}`);
+          const rawOut = (stdout || stderr || "OK (no output)").trim();
+          const llmOut = rawOut.slice(0, 2500);
+          lastSuccess = { command: decision.command, raw: rawOut.slice(0, 8000) };
+          executedOutputs.push(`$ ${decision.command}\n${llmOut}`);
+
           messages.push({ role: "assistant", content: JSON.stringify(decision) });
           messages.push({
             role: "user",
-            content: `Command output:\n${output}\n\nIf you have all the data needed for the objective, respond now with {"action": "done", "summary": "..."} including the actual extracted data.`
+            content: raw_output === true
+              ? `Command output (truncated preview):\n${llmOut}\n\nIf this output satisfies the objective, respond now with {"action": "done", "summary": ""}. The verbatim output will be returned directly.`
+              : `Command output:\n${llmOut}\n\nIf you have all the data needed for the objective, respond now with {"action": "done", "summary": "..."} including the actual extracted data.`
           });
         } catch (err) {
+          if (isNoMatchExit(decision.command, err)) {
+            consecutiveErrors = 0;
+            const noMatchMsg = "No matches found (exit code 1).";
+            executedOutputs.push(`$ ${decision.command}\n${noMatchMsg}`);
+            messages.push({ role: "assistant", content: JSON.stringify(decision) });
+            messages.push({
+              role: "user",
+              content: `${noMatchMsg}\nThis is not a syntax error—your pattern simply matched nothing. Try listing files with "ls -1" or broadening the pattern, or respond with {"action": "done", "summary": "No matches found."}.`
+            });
+            continue;
+          }
+
           consecutiveErrors++;
           const errText = (err.stderr || err.message || "Unknown error").trim().slice(0, 1500);
           if (consecutiveErrors >= 2) {
@@ -185,6 +304,10 @@ server.tool(
           content: `Invalid format: if action is "run" you must provide "command"; if finished use action "done" with "summary".`
         });
       }
+    }
+
+    if (raw_output === true && lastSuccess) {
+      return { content: [{ type: "text", text: lastSuccess.raw }] };
     }
 
     if (executedOutputs.length > 0) {
