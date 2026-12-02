@@ -7,6 +7,9 @@ import {
   isNoMatchExit,
   server
 } from "../index.js";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
 test("local_exec blocks destructive and privileged shell commands", () => {
   const dangerous = [
@@ -77,5 +80,43 @@ test("registers local_exec tool on MCP server", () => {
   assert.ok(server, "MCP server should be defined");
   if (server._registeredTools) {
     assert.ok(server._registeredTools.local_exec, "local_exec tool should be registered");
+  }
+});
+
+test("logTrace is a no-op when disabled and writes valid JSONL when enabled", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "local-exec-trace-"));
+  try {
+    const sample = {
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "list files" }
+      ],
+      decision: { action: "done", summary: "file.txt" },
+      steps: 1,
+      hadErrors: false,
+      rawOutput: true
+    };
+
+    // Disabled (empty path): must not create any file
+    await logTrace(sample, "");
+    const filesBefore = await readdir(tmpDir);
+    assert.equal(filesBefore.length, 0);
+
+    // Enabled: creates nested dir and appends valid JSONL with final assistant turn
+    const traceFile = path.join(tmpDir, "nested", "trace.jsonl");
+    await logTrace(sample, traceFile);
+
+    const lines = (await readFile(traceFile, "utf8")).trim().split("\n");
+    assert.equal(lines.length, 1);
+
+    const record = JSON.parse(lines[0]);
+    assert.equal(record.steps, 1);
+    assert.equal(record.had_errors, false);
+    assert.equal(record.raw_output, true);
+    assert.equal(record.messages.length, 3);
+    assert.equal(record.messages[2].role, "assistant");
+    assert.deepEqual(JSON.parse(record.messages[2].content), sample.decision);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
   }
 });

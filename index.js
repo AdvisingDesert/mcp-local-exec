@@ -5,10 +5,36 @@ import os from "node:os";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { pathToFileURL } from "node:url";
+import { appendFile, mkdir } from "node:fs/promises";
+import path from "node:path";
 
 const execAsync = promisify(exec);
 const OLLAMA_URL = process.env.OLLAMA_URL || "http://localhost:11434/api/chat";
 const MODEL = process.env.OLLAMA_MODEL || "qwen3.5:4b";
+
+const TRACE_LOG_PATH = process.env.LOCAL_EXEC_TRACE_FILE || "";
+
+export async function logTrace({ messages, decision, steps, hadErrors, rawOutput }, tracePath = TRACE_LOG_PATH) {
+  if (!tracePath) return;
+  try {
+    const fullMessages = [
+      ...messages,
+      { role: "assistant", content: JSON.stringify(decision) }
+    ];
+    const record = {
+      timestamp: new Date().toISOString(),
+      model: MODEL,
+      steps,
+      had_errors: hadErrors,
+      raw_output: rawOutput ?? null,
+      messages: fullMessages
+    };
+    await mkdir(path.dirname(tracePath), { recursive: true });
+    await appendFile(tracePath, JSON.stringify(record) + "\n", "utf8");
+  } catch {
+    // Never break MCP tool execution if trace logging fails
+  }
+}
 
 const PLATFORM = os.platform();
 const OS_NAME =
@@ -185,6 +211,7 @@ server.tool(
     ];
 
     let consecutiveErrors = 0;
+    let totalErrors = 0;
     const executedOutputs = [];
     let lastSuccess = null;
 
@@ -207,6 +234,16 @@ server.tool(
       }
 
       if (decision.action === "done") {
+
+          // hook for logs for future 
+        await logTrace({
+          messages,
+          decision,
+          steps: step + 1,
+          hadErrors: totalErrors > 0,
+          rawOutput: raw_output
+        });
+
         // Explicit raw_output=true -> return verbatim stdout without LLM rewriting
         if (raw_output === true && lastSuccess) {
           return { content: [{ type: "text", text: lastSuccess.raw }] };
@@ -286,6 +323,7 @@ server.tool(
           }
 
           consecutiveErrors++;
+          totalErrors++;
           const errText = (err.stderr || err.message || "Unknown error").trim().slice(0, 1500);
           if (consecutiveErrors >= 2) {
             return {
